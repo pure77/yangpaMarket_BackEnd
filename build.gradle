@@ -83,10 +83,11 @@ tasks.named('test') {
 	// multiserver=true: 서버 2대 재현 테스트(MultiServerBidTest) 실행. Docker 필요.
 	// multiserver.distributedLock=false: 서버 2대 테스트를 분산 락 없이(도입 전 상태로) 실행 — 비교용
 	// multiserver.load=true: 서버 2대 부하 측정(MultiServerLoadTest) — 사전 거절 켬/끔별 DB 쿼리 수. 파라미터는 multiserver.load.*
+	// multiserver.load.fault=latency|timeout: 서버 2대 부하 중 Redis 장애 주입 측정(MultiServerFaultLoadTest, multiserver.load=true와 함께). 구간 길이 multiserver.load.fault.phaseSeconds(기본 20)
 	['loadtest', 'load.profile', 'load.subscribers', 'load.bidders', 'load.seconds', 'load.thinkMillis',
 	 'load.poolSize', 'load.sweep', 'load.auctions', 'load.auctionSweep', 'load.precheck', 'load.priceReadAt', 'multiserver', 'multiserver.distributedLock',
 	 'multiserver.load', 'multiserver.load.auctions', 'multiserver.load.bidders', 'multiserver.load.seconds',
-	 'multiserver.load.thinkMillis', 'multiserver.load.priceReadAt'].each { key ->
+	 'multiserver.load.thinkMillis', 'multiserver.load.priceReadAt', 'multiserver.load.fault', 'multiserver.load.fault.phaseSeconds'].each { key ->
 		if (System.getProperty(key) != null) {
 			systemProperty key, System.getProperty(key)
 		}
