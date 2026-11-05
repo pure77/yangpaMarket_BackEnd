@@ -36,7 +36,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -67,8 +66,14 @@ import org.testcontainers.utility.DockerImageName;
  *   - 응답은 "보낸 시각"이 속한 구간으로 센다(장애 중 보냈다가 복구 후 돌아온 응답도 장애 구간).
  *   - 락·가드 카운터는 구간 경계 시각의 스냅샷 차이다. 경계에 걸친 요청이 있어 응답 집계와 몇 건 어긋날 수 있다(처리 중이던 요청).
  *
- * [장애 종류] latency: 응답 방향에 300ms 지연(운영 비율 유지: 차단기 느림 기준 200ms &lt; 300ms &lt; Redis 타임아웃 500ms — 느리지만 타임아웃은 아님).
- *   timeout: 응답을 영원히 안 줌(블랙홀) → 500ms 타임아웃 → 메모리 락 폴백 → 차단기.
+ * [장애 종류] latency: 응답 방향(downstream)에 지연을 건다. 기본 300ms = 차단기 느림 기준 200ms &lt; 지연 &lt; Redis 타임아웃 500ms (느리지만 타임아웃은 아님).
+ *   timeout: 응답 방향의 toxic이 "응답만" 붙잡는다 — 요청은 Redis에 도착해 명령은 실제로 실행된다(락이 잡히거나 record가 적용될 수 있음).
+ *   즉 연결 단절이 아니라 "응답 유실" 장애다. 클라이언트는 타임아웃 → 메모리 락 폴백 → 차단기 순으로 반응한다.
+ *
+ * [값 크기 — 확대 값 vs 운영 값] 기본값(타임아웃 500ms / 느림 기준 200ms / 지연 300ms)은 이 PC의 Docker 왕복이 느려서 Redis 시간만 운영의 약 10배로 키운 것이다.
+ *   트랜잭션 시간·요청 도착 간격은 그대로이므로 Redis 구간이 상대적으로 훨씬 커져, 차단기가 열리기 전의 직렬 구간(메모리 락 안에서 Redis 왕복 2번 × 10건)이
+ *   실제보다 크게 부풀어 장애 구간이 과장된다. 운영 값으로 다시 재려면 -Dmultiserver.load.fault.redisTimeout=50ms -Dmultiserver.load.fault.slowCall=30ms
+ *   -Dmultiserver.load.fault.latencyMs=40 을 준다(리포트 머리말에 실제 적용 값이 찍힌다).
  *
  * [정합성 — 실패로 보는 것]
  *   1) 500·IO 오류 등 예상 밖 응답이 있으면 실패. 2) DB 입찰 수 합계 == 201 응답 수(장애 중에도 중복·누락 없음).
@@ -93,11 +98,15 @@ class MultiServerFaultLoadTest {
     private static final long INCREMENT = 10_000L;
     private static final long START_PRICE = 10_000L;
     private static final int PROXY_PORT = 8666;
-    private static final long LATENCY_MS = 300;
     private static final long MAX_LATENCY_VERDICT_MS = 2_500;
     private static final String[] PHASE_NAMES = {"정상", "장애", "복구"};
 
     private final String fault = System.getProperty("multiserver.load.fault");
+    // [값을 바꿀 수 있게] 기본값은 이 PC용 확대 값(Redis 시간만 운영의 10배 안팎): Redis 타임아웃 500ms / 차단기 느림 기준 200ms / 주입 지연 300ms.
+    //   운영 값(50ms / 30ms / 40ms)으로도 돌릴 수 있다. 비율은 "느림 기준 < 주입 지연 < 타임아웃"을 유지해야 latency 시나리오가 성립한다.
+    private final String redisTimeout = System.getProperty("multiserver.load.fault.redisTimeout", "500ms");
+    private final String slowCall = System.getProperty("multiserver.load.fault.slowCall", "200ms");
+    private final long latencyMs = Long.getLong("multiserver.load.fault.latencyMs", 300L);
     private final int phaseSeconds = Integer.getInteger("multiserver.load.fault.phaseSeconds", 20);
     private final int bidders = Integer.getInteger("multiserver.load.bidders", 100);
     private final int thinkMillis = Integer.getInteger("multiserver.load.thinkMillis", 3000);
@@ -118,9 +127,10 @@ class MultiServerFaultLoadTest {
             throw new IllegalStateException(MultiServerTestSupport.class.getSimpleName() + ": Docker Desktop을 켠 뒤 다시 실행하세요.");
         }
         line("━━ 서버 2대 부하 + Redis 장애 주입 ━━ " + LocalDateTime.now().withNano(0));
-        line(String.format("장애=%s%s, 구간 %d초×3 (정상/장애/복구), 입찰자 %d명 (A·B 절반씩), 경매 1건, 생각 시간 %d~%dms, 가격 읽는 시점 send, 분산 락 켬, 사전 거절 켬",
-                fault, "latency".equals(fault) ? " " + LATENCY_MS + "ms" : " (무응답)", phaseSeconds, bidders,
-                thinkMillis / 2, thinkMillis * 2));
+        line(String.format("장애=%s%s, 구간 %d초×3 (정상/장애/복구), 입찰자 %d명 (A·B 절반씩), 경매 1건, 생각 시간 %d~%dms, 가격 읽는 시점 send, 분산 락 켬, 사전 거절 켬\n유효 값: Redis 타임아웃 %s / 차단기 느림 기준 %s / 주입 지연 %s",
+                fault, "latency".equals(fault) ? " " + latencyMs + "ms" : " (응답 유실)", phaseSeconds, bidders,
+                thinkMillis / 2, thinkMillis * 2, redisTimeout, slowCall,
+                "latency".equals(fault) ? latencyMs + "ms" : "(해당 없음)"));
 
         Network network = Network.newNetwork();
         GenericContainer<?> redis = new GenericContainer<>(DockerImageName.parse("redis:7-alpine"))
@@ -138,17 +148,37 @@ class MultiServerFaultLoadTest {
             String proxyHost = toxiproxy.getHost();
             int proxyPort = toxiproxy.getMappedPort(PROXY_PORT);
 
-            a = MultiServerTestSupport.startServer("A", "create", proxyHost, proxyPort, true);
-            b = MultiServerTestSupport.startServer("B", "validate", proxyHost, proxyPort, true);
+            a = MultiServerTestSupport.startServer("A", "create", proxyHost, proxyPort, true, serverOverrides());
+            b = MultiServerTestSupport.startServer("B", "validate", proxyHost, proxyPort, true, serverOverrides());
             runScenario(a, b, proxy, redis);
         } finally {
-            if (b != null) b.close();
-            if (a != null) a.close();
-            toxiproxy.stop();
-            redis.stop();
-            network.close();
-            writeReport();
+            // [원래 실패를 가리지 않는다] 정리·리포트 쓰기가 예외를 던져도 본문의 단정 실패가 사라지면 안 되므로 각각 잡아 로그만 남긴다.
+            ServerHandle lastB = b; // 람다에서 쓰려면 사실상 final이어야 한다
+            ServerHandle lastA = a;
+            quietly(() -> { if (lastB != null) lastB.close(); });
+            quietly(() -> { if (lastA != null) lastA.close(); });
+            quietly(toxiproxy::stop);
+            quietly(redis::stop);
+            quietly(network::close);
+            quietly(this::writeReport);
         }
+    }
+
+    private interface Cleanup {
+        void run() throws Exception;
+    }
+
+    private static void quietly(Cleanup cleanup) {
+        try {
+            cleanup.run();
+        } catch (Exception e) {
+            System.err.println("[정리 중 오류 — 무시] " + e);
+        }
+    }
+
+    /** 서버 기본값(타임아웃 500ms / 느림 기준 200ms)을 이 테스트에서 고른 값으로 바꾼다. 다른 테스트의 기본값은 그대로다. */
+    private Map<String, String> serverOverrides() {
+        return Map.of("spring.data.redis.timeout", redisTimeout, "app.bid.lock.breaker.slow-call", slowCall);
     }
 
     private void runScenario(ServerHandle a, ServerHandle b, Proxy proxy, GenericContainer<?> redis) throws Exception {
@@ -205,7 +235,7 @@ class MultiServerFaultLoadTest {
             } finally {
                 pool.shutdownNow();
                 timer.shutdownNow();
-                removeFault(proxy); // 중간에 실패해도 장애를 남기지 않는다
+                quietly(() -> removeFault(proxy)); // 중간에 실패해도 장애를 남기지 않는다(이 정리 실패가 본문 실패를 가리지 않게)
             }
             snaps[3] = snapshot(a, b);
 
@@ -217,11 +247,9 @@ class MultiServerFaultLoadTest {
             report3(all, snaps, created, unexpected, http500);
 
             // ── 정합성 ──
-            long dbPrice = 0;
-            long bidCount;
             Auction reloaded = a.bean(AuctionRepository.class).findByPublicId(auction.getPublicId()).orElseThrow();
-            bidCount = reloaded.getBidCount();
-            dbPrice = reloaded.getCurrentPrice();
+            long bidCount = reloaded.getBidCount();
+            long dbPrice = reloaded.getCurrentPrice();
             int createdTotal = created[0] + created[1] + created[2];
             String redisPrice = redisPrice(redis, reloaded.getId());
             GuardStats recoveryGuard = snaps[3].guard().minus(snaps[2].guard());
@@ -277,7 +305,7 @@ class MultiServerFaultLoadTest {
     private void injectFault(Proxy proxy) {
         try {
             if ("latency".equals(fault)) {
-                proxy.toxics().latency("fault", ToxicDirection.DOWNSTREAM, LATENCY_MS);
+                proxy.toxics().latency("fault", ToxicDirection.DOWNSTREAM, latencyMs);
             } else {
                 proxy.toxics().timeout("fault", ToxicDirection.DOWNSTREAM, 0); // 0 = 연결은 유지하고 응답을 안 줌
             }

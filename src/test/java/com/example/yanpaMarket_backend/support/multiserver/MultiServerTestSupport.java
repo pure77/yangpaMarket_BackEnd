@@ -1,6 +1,8 @@
 package com.example.yanpaMarket_backend.support.multiserver;
 
 import com.example.yanpaMarket_backend.YanpaMarketBackendApplication;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -71,30 +73,41 @@ public final class MultiServerTestSupport {
      */
     public static ServerHandle startServer(String name, String ddlAuto, String redisHost, int redisPort,
                                            boolean precheckEnabled) {
+        return startServer(name, ddlAuto, redisHost, redisPort, precheckEnabled, Map.of());
+    }
+
+    /**
+     * @param overrides 기본 인자 중 같은 이름(예: spring.data.redis.timeout, app.bid.lock.breaker.slow-call)을 이 값으로 바꾼다.
+     *                  [왜 맵인가] 같은 옵션을 두 번 넘기면 Spring이 쉼표로 이어 붙이므로, 덧붙이지 않고 값을 교체해야 한다.
+     *                  장애 주입 측정(MultiServerFaultLoadTest)이 운영 값 / 확대 값을 고를 때만 쓰고, 다른 테스트의 기본값은 그대로다.
+     */
+    public static ServerHandle startServer(String name, String ddlAuto, String redisHost, int redisPort,
+                                           boolean precheckEnabled, Map<String, String> overrides) {
         MySQLContainer db = mysql();
         String jdbcUrl = db.getJdbcUrl()
                 + (db.getJdbcUrl().contains("?") ? "&" : "?")
                 + "serverTimezone=Asia/Seoul&useSSL=false&allowPublicKeyRetrieval=true";
-        String[] args = {
-                "--spring.profiles.active=test",
-                "--server.port=0",
-                "--spring.datasource.url=" + jdbcUrl,
-                "--spring.datasource.username=" + db.getUsername(),
-                "--spring.datasource.password=" + db.getPassword(),
-                "--spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver",
-                "--spring.flyway.enabled=false",
-                "--spring.jpa.hibernate.ddl-auto=" + ddlAuto,
-                "--spring.data.redis.host=" + redisHost,
-                "--spring.data.redis.port=" + redisPort,
-                "--spring.data.redis.timeout=500ms",
-                "--app.bid.precheck.enabled=" + precheckEnabled,
-                // [분산 락] 기본 켬(2단계). -Dmultiserver.distributedLock=false면 도입 전 상태(서버마다 따로 락)를 재현한다.
-                "--app.bid.lock.distributed.enabled=" + System.getProperty("multiserver.distributedLock", "true"),
-                // [차단기] 이 PC는 Docker 경유 Redis 왕복이 부하 시 수십 ms까지 늘어, 운영값(30ms)이면 정상 Redis에도 차단기가 열린다.
-                "--app.bid.lock.breaker.slow-call=200ms",
-                "--spring.application.name=multiserver-" + name,
-                "--app.upload.dir=build/test-uploads/multiserver-" + name,
-        };
+        Map<String, String> options = new LinkedHashMap<>();
+        options.put("spring.profiles.active", "test");
+        options.put("server.port", "0");
+        options.put("spring.datasource.url", jdbcUrl);
+        options.put("spring.datasource.username", db.getUsername());
+        options.put("spring.datasource.password", db.getPassword());
+        options.put("spring.datasource.driver-class-name", "com.mysql.cj.jdbc.Driver");
+        options.put("spring.flyway.enabled", "false");
+        options.put("spring.jpa.hibernate.ddl-auto", ddlAuto);
+        options.put("spring.data.redis.host", redisHost);
+        options.put("spring.data.redis.port", String.valueOf(redisPort));
+        options.put("spring.data.redis.timeout", "500ms");
+        options.put("app.bid.precheck.enabled", String.valueOf(precheckEnabled));
+        // [분산 락] 기본 켬(2단계). -Dmultiserver.distributedLock=false면 도입 전 상태(서버마다 따로 락)를 재현한다.
+        options.put("app.bid.lock.distributed.enabled", System.getProperty("multiserver.distributedLock", "true"));
+        // [차단기] 이 PC는 Docker 경유 Redis 왕복이 부하 시 수십 ms까지 늘어, 운영값(30ms)이면 정상 Redis에도 차단기가 열린다.
+        options.put("app.bid.lock.breaker.slow-call", "200ms");
+        options.put("spring.application.name", "multiserver-" + name);
+        options.put("app.upload.dir", "build/test-uploads/multiserver-" + name);
+        options.putAll(overrides);
+        String[] args = options.entrySet().stream().map(e -> "--" + e.getKey() + "=" + e.getValue()).toArray(String[]::new);
         try {
             ConfigurableApplicationContext context = new SpringApplicationBuilder(YanpaMarketBackendApplication.class).run(args);
             int port = ((WebServerApplicationContext) context).getWebServer().getPort();
