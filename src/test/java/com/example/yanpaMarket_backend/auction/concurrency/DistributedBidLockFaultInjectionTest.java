@@ -91,12 +91,18 @@ class DistributedBidLockFaultInjectionTest {
 
     @AfterEach
     void cleanUp() throws Exception {
-        // 다음 테스트에 장애가 새지 않게 toxic을 전부 제거하고 클라이언트를 닫는다.
-        for (Toxic toxic : proxy.toxics().getAll()) {
-            toxic.remove();
-        }
-        if (client != null) {
-            client.shutdown();
+        try {
+            // 다음 테스트에 장애가 새지 않게 toxic을 전부 제거한다.
+            for (Toxic toxic : proxy.toxics().getAll()) {
+                toxic.remove();
+            }
+            // [락 키 격리] 무응답 toxic은 응답만 막으므로 Redis에는 auction:{id}:lock(lease 3s)이 이미 걸려 있을 수 있다.
+            //   프록시를 거치지 않고(컨테이너 안 redis-cli) 지워서 다음 테스트가 남의 키에 막히지 않게 한다. 경매 ID도 테스트마다 다르다.
+            redis.execInContainer("redis-cli", "FLUSHALL");
+        } finally {
+            if (client != null) {
+                client.shutdown(); // toxic 제거가 실패해도 클라이언트는 반드시 닫는다
+            }
         }
     }
 
@@ -130,11 +136,11 @@ class DistributedBidLockFaultInjectionTest {
     }
 
     /** 느린 Redis로 만들어 차단기를 연다(시나리오 1·3 공용). 호출 기록을 돌려준다. */
-    private List<Call> openBreakerWithLatency(DistributedBidLock lock, int calls, int[] counter) throws Exception {
+    private List<Call> openBreakerWithLatency(DistributedBidLock lock, long auctionId, int calls, int[] counter) throws Exception {
         proxy.toxics().latency("slow", ToxicDirection.DOWNSTREAM, LATENCY_MS);
         List<Call> history = new ArrayList<>();
         for (int i = 0; i < calls; i++) {
-            history.add(call(lock, 1L, counter));
+            history.add(call(lock, auctionId, counter));
         }
         return history;
     }
@@ -144,7 +150,7 @@ class DistributedBidLockFaultInjectionTest {
         DistributedBidLock lock = newLock(new InMemoryBidLock());
         int[] counter = {0};
 
-        List<Call> history = openBreakerWithLatency(lock, 30, counter);
+        List<Call> history = openBreakerWithLatency(lock, 101L, 30, counter);
 
         List<Call> viaRedis = history.stream().filter(c -> !c.skipped()).toList();
         List<Long> skippedMillis = history.stream().filter(Call::skipped).map(Call::millis).toList();
@@ -158,6 +164,10 @@ class DistributedBidLockFaultInjectionTest {
         assertThat(history).as("차단기가 열려도 입찰 결과는 정상").hasSize(30);
         assertThat(counter[0]).isEqualTo(30);
         assertThat(lock.stats().waitTimeouts()).isZero();
+        // [느리지만 타임아웃은 아님] 지연이 Redisson 타임아웃(500ms)을 넘었다면 fallbacks가 생긴다. 0이고 Redis를 거친 호출이 전부
+        //   락을 잡았어야(acquired) "느린 Redis" 시나리오가 성립한다.
+        assertThat(lock.stats().fallbacks()).as("타임아웃 폴백 없음").isZero();
+        assertThat(lock.stats().acquired()).as("Redis 거친 호출은 전부 락 획득").isEqualTo(viaRedis.size());
         // 최소 10건이 모여야 판정(minimumNumberOfCalls=10)하므로 이론상 10건에서 열린다. 첫 연결 지연 등 여유로 12까지 허용.
         assertThat(viaRedis.size()).as("열리기까지 Redis를 거친 호출 수").isLessThanOrEqualTo(12);
         assertThat(skippedMillis).isNotEmpty();
@@ -174,7 +184,7 @@ class DistributedBidLockFaultInjectionTest {
 
         List<Call> history = new ArrayList<>();
         for (int i = 0; i < 20; i++) {
-            history.add(call(lock, 1L, counter));
+            history.add(call(lock, 102L, counter));
         }
 
         List<Call> beforeOpen = history.stream().filter(c -> !c.skipped()).toList();
@@ -195,7 +205,7 @@ class DistributedBidLockFaultInjectionTest {
     void 장애가_풀리면_시험_호출_뒤_차단기가_닫히고_다시_Redis_락을_쓴다() throws Exception {
         DistributedBidLock lock = newLock(new InMemoryBidLock());
         int[] counter = {0};
-        openBreakerWithLatency(lock, 15, counter);
+        openBreakerWithLatency(lock, 103L, 15, counter);
         assertThat(breaker.getState()).as("장애 중 차단기").isEqualTo(CircuitBreaker.State.OPEN);
         long acquiredWhileOpen = lock.stats().acquired();
 
@@ -207,9 +217,9 @@ class DistributedBidLockFaultInjectionTest {
 
         // 반열림: 시험 호출 3건이 정상이면 닫힌다. 여유로 최대 6번까지 호출해 상태를 본다.
         for (int i = 0; i < 6 && breaker.getState() != CircuitBreaker.State.CLOSED; i++) {
-            call(lock, 1L, counter);
+            call(lock, 103L, counter);
         }
-        call(lock, 1L, counter); // 닫힌 뒤 한 번 더 — Redis 락을 다시 쓰는지 확인
+        call(lock, 103L, counter); // 닫힌 뒤 한 번 더 — Redis 락을 다시 쓰는지 확인
         System.out.println("[장애주입-3] 상태=" + breaker.getState() + " acquired(열림 중)=" + acquiredWhileOpen
                 + " acquired(복구 후)=" + lock.stats().acquired() + " stats=" + lock.stats());
 
@@ -239,7 +249,7 @@ class DistributedBidLockFaultInjectionTest {
                 for (int i = 0; i < perThread; i++) {
                     long callStart = System.nanoTime();
                     try {
-                        lock.executeWithLock(1L, () -> {
+                        lock.executeWithLock(104L, () -> {
                             maxInFlight.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
                             int read = counter[0];
                             Thread.onSpinWait();
@@ -275,8 +285,8 @@ class DistributedBidLockFaultInjectionTest {
         //   그래서 409가 0건이 아니라, "모든 409는 메모리 락 상한에서 나왔고 Redis 대기 초과는 없다"를 단정한다.
         assertThat(local.waitTimeouts()).as("409는 전부 메모리 락 대기 상한에서").isEqualTo(conflicts.get());
         assertThat(lock.stats().waitTimeouts()).as("Redis 락 대기 초과(409)").isZero();
-        // 한 호출의 최대 시간 = 메모리 대기 상한 2s + 마진 0.8s(Redis 한 번 왕복 ~0.4s + Windows 변동). 스레드가 쌓이지 않는다는 성질.
-        assertThat(maxCallMillis.get()).as("한 호출 최대 시간(ms)").isLessThan(2_800);
+        // 한 호출의 최대 시간 상한 3s = 메모리 대기 상한 2s + Redis를 거치는 호출 하나(~0.4s) + Windows 변동 여유. 스레드가 쌓이지 않는다는 성질.
+        assertThat(maxCallMillis.get()).as("한 호출 최대 시간(ms)").isLessThan(3_000);
         // 상한 30s 근거: 차단기가 열리기 전 10건 × (락 200ms + 해제 200ms) ≈ 4s 후에는 Redis를 건너뛰어 나머지는 즉시 처리된다.
         // 차단기가 안 열린다 해도 160건 × 0.4s = 64s이므로 이 상한은 "차단기가 일한다"는 간접 증거이기도 하다. Windows 변동 여유로 넉넉히.
         assertThat(elapsedMs).as("전체 소요").isLessThan(30_000);
