@@ -1,6 +1,8 @@
 package com.example.yanpaMarket_backend.support.multiserver;
 
 import com.example.yanpaMarket_backend.YanpaMarketBackendApplication;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -25,6 +27,8 @@ import org.testcontainers.utility.DockerImageName;
  *
  * [Redis 타임아웃 500ms] 이 PC는 부하 시 Docker 경유 Redis 왕복이 50ms를 넘을 수 있다(진단 결과).
  *   운영 기본값(50ms)이면 사전 거절이 타임아웃으로 건너뛰어져 엄격 검사가 이유 없이 실패할 수 있어서, 이 테스트에서만 늘린다.
+ *
+ * [분산 락] 두 서버는 같은 Redis의 auction:{id}:lock을 다툰다. Redisson 타임아웃은 spring.data.redis.timeout(500ms)을 따른다.
  */
 public final class MultiServerTestSupport {
 
@@ -59,26 +63,51 @@ public final class MultiServerTestSupport {
      * @param ddlAuto  첫 서버 "create", 그 뒤 서버 "validate"
      */
     public static ServerHandle startServer(String name, String ddlAuto, String redisHost, int redisPort) {
+        return startServer(name, ddlAuto, redisHost, redisPort, true);
+    }
+
+    /**
+     * @param precheckEnabled Redis 사전 거절 켬/끔. 서버 2대 부하 측정(MultiServerLoadTest)이 켬/끔을 비교할 때 쓴다.
+     *                        끄면 NoOpBidPriceGuard — 사전 거절에는 Redis를 쓰지 않는다.
+     *                        분산 락은 별도 스위치(-Dmultiserver.distributedLock)라, 켜져 있으면 사전 거절이 꺼져도 락에는 Redis를 쓴다.
+     */
+    public static ServerHandle startServer(String name, String ddlAuto, String redisHost, int redisPort,
+                                           boolean precheckEnabled) {
+        return startServer(name, ddlAuto, redisHost, redisPort, precheckEnabled, Map.of());
+    }
+
+    /**
+     * @param overrides 기본 인자 중 같은 이름(예: spring.data.redis.timeout, app.bid.lock.breaker.slow-call)을 이 값으로 바꾼다.
+     *                  [왜 맵인가] 같은 옵션을 두 번 넘기면 Spring이 쉼표로 이어 붙이므로, 덧붙이지 않고 값을 교체해야 한다.
+     *                  장애 주입 측정(MultiServerFaultLoadTest)이 운영 값 / 확대 값을 고를 때만 쓰고, 다른 테스트의 기본값은 그대로다.
+     */
+    public static ServerHandle startServer(String name, String ddlAuto, String redisHost, int redisPort,
+                                           boolean precheckEnabled, Map<String, String> overrides) {
         MySQLContainer db = mysql();
         String jdbcUrl = db.getJdbcUrl()
                 + (db.getJdbcUrl().contains("?") ? "&" : "?")
                 + "serverTimezone=Asia/Seoul&useSSL=false&allowPublicKeyRetrieval=true";
-        String[] args = {
-                "--spring.profiles.active=test",
-                "--server.port=0",
-                "--spring.datasource.url=" + jdbcUrl,
-                "--spring.datasource.username=" + db.getUsername(),
-                "--spring.datasource.password=" + db.getPassword(),
-                "--spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver",
-                "--spring.flyway.enabled=false",
-                "--spring.jpa.hibernate.ddl-auto=" + ddlAuto,
-                "--spring.data.redis.host=" + redisHost,
-                "--spring.data.redis.port=" + redisPort,
-                "--spring.data.redis.timeout=500ms",
-                "--app.bid.precheck.enabled=true",
-                "--spring.application.name=multiserver-" + name,
-                "--app.upload.dir=build/test-uploads/multiserver-" + name,
-        };
+        Map<String, String> options = new LinkedHashMap<>();
+        options.put("spring.profiles.active", "test");
+        options.put("server.port", "0");
+        options.put("spring.datasource.url", jdbcUrl);
+        options.put("spring.datasource.username", db.getUsername());
+        options.put("spring.datasource.password", db.getPassword());
+        options.put("spring.datasource.driver-class-name", "com.mysql.cj.jdbc.Driver");
+        options.put("spring.flyway.enabled", "false");
+        options.put("spring.jpa.hibernate.ddl-auto", ddlAuto);
+        options.put("spring.data.redis.host", redisHost);
+        options.put("spring.data.redis.port", String.valueOf(redisPort));
+        options.put("spring.data.redis.timeout", "500ms");
+        options.put("app.bid.precheck.enabled", String.valueOf(precheckEnabled));
+        // [분산 락] 기본 켬(2단계). -Dmultiserver.distributedLock=false면 도입 전 상태(서버마다 따로 락)를 재현한다.
+        options.put("app.bid.lock.distributed.enabled", System.getProperty("multiserver.distributedLock", "true"));
+        // [차단기] 이 PC는 Docker 경유 Redis 왕복이 부하 시 수십 ms까지 늘어, 운영값(30ms)이면 정상 Redis에도 차단기가 열린다.
+        options.put("app.bid.lock.breaker.slow-call", "200ms");
+        options.put("spring.application.name", "multiserver-" + name);
+        options.put("app.upload.dir", "build/test-uploads/multiserver-" + name);
+        options.putAll(overrides);
+        String[] args = options.entrySet().stream().map(e -> "--" + e.getKey() + "=" + e.getValue()).toArray(String[]::new);
         try {
             ConfigurableApplicationContext context = new SpringApplicationBuilder(YanpaMarketBackendApplication.class).run(args);
             int port = ((WebServerApplicationContext) context).getWebServer().getPort();
