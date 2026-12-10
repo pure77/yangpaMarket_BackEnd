@@ -2,7 +2,7 @@ package com.example.yanpaMarket_backend.auction.scheduler;
 
 import com.example.yanpaMarket_backend.auction.service.AuctionCloseService;
 import com.example.yanpaMarket_backend.auction.service.AuctionCloseService.CloseResult;
-import java.time.LocalDateTime;
+import com.example.yanpaMarket_backend.common.time.AuctionClock;
 import java.util.List;
 import lombok.RequiredArgsConstructor;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
@@ -41,7 +41,8 @@ import org.springframework.stereotype.Component;
  * [알려진 한계 — 미수정]
  *   1) 서버 2대면 중복 실행: 각 서버가 스케줄러를 돌린다. @Version이 DB 이중 수정은 막지만
  *      broadcast는 두 번 나갈 수 있다. ShedLock 같은 분산 스케줄러 락 필요.
- *      → InMemoryBidLock, SimpleBroker와 같은 시점에 함께 해결해야 하는 항목.
+ *      → 입찰 락의 서버 간 문제는 2단계(DistributedBidLock)에서 해결됐다. 이 항목은 3단계에서
+ *        SimpleBroker 한계와 함께 해결한다.
  *   2) 종료 1건당 쿼리 3번(경매/입찰/낙찰자 조회). 건별 트랜잭션이라 배치 선조회로 줄이기 어렵다
  *      — 선조회한 낙찰 정보는 그 사이 새 입찰이 들어오면 낡은 값이 되기 때문이다.
  *      다만 여기서 N은 "10초 안에 만료된 경매 수"라 보통 0~수 건이고 전부 PK 조회다.
@@ -53,6 +54,8 @@ public class AuctionCloseScheduler {
 
     private final AuctionCloseService auctionCloseService;
     private final SimpMessagingTemplate messagingTemplate;
+    // [판정 시각] 경매 판정 시각은 AuctionClock 한 곳에서 받는다. 서버 증설 시 구현체만 바꾸기 위해서다.
+    private final AuctionClock auctionClock;
 
     /**
      * [왜 fixedDelay인가 — fixedRate와의 차이]
@@ -86,7 +89,7 @@ public class AuctionCloseScheduler {
         //   아래처럼 별도 빈으로 분리하면 주입받은 auctionCloseService가 "프록시"이므로
         //   외부 호출이 되어 트랜잭션이 정상적으로 열린다. 구조적으로 실수할 수 없다.
         //   (BidService는 순서 제어까지 필요해 TransactionTemplate을 썼다 — 같은 문제, 다른 해법)
-        List<CloseResult> results = auctionCloseService.closeExpiredWithDestination(LocalDateTime.now());
+        List<CloseResult> results = auctionCloseService.closeExpiredWithDestination(auctionClock.now());
         // [커밋 후 broadcast] 위 메서드가 "반환된 시점 = 커밋 완료"다.
         //   롤백되면 예외가 전파되어 이 루프에 도달하지 않는다. BidService와 동일한 원칙.
         for (CloseResult result : results) {
