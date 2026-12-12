@@ -19,8 +19,9 @@ import org.springframework.stereotype.Service;
  *   unless: 없는 사용자(Optional.empty → #result == null)는 캐시하지 않는다.
  *   (Spring Cache는 Optional의 내용물을 꺼내 저장하고, 꺼낼 때 다시 Optional로 감싸 돌려준다)
  *
- * [주의] 사용자 상태(탈퇴/정지)나 닉네임을 바꾸는 기능을 추가하면 그 메서드에
- *   @CacheEvict(cacheNames = CacheNames.USER_SUMMARY_BY_PUBLIC_ID, key = "<publicId>")를 붙일 것.
+ * [주의] 사용자 상태(탈퇴/정지)나 닉네임을 바꾸는 기능을 추가하면 그 트랜잭션 안에서
+ *   publishEvent(new UserCacheEvictEvent(publicId))를 발행할 것(@CacheEvict 대신 — 서버 2대 이상이면 한 서버만 지운다).
+ *   모든 서버 무효화는 UserSummaryCacheInvalidator가 맡는다.
  */
 @Service
 @RequiredArgsConstructor

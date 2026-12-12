@@ -25,9 +25,12 @@ import org.springframework.context.annotation.Configuration;
  *   auctionIdByPublicId   : 최대 1만 건, 마지막 접근 후 1시간 → 끝난 경매는 아무도 안 찾으니 자연스럽게 빠진다.
  *   userSummaryByPublicId : 최대 1만 건, "저장 후" 10분 → expireAfterAccess로 하면 계속 입찰하는 사용자는
  *                           영원히 갱신되지 않는다. 저장 시점 기준이어야 닉네임 등이 최대 10분 안에 반영된다.
- *   [주의] 사용자 상태(탈퇴/정지)나 닉네임을 바꾸는 기능을 추가하면 그 메서드에 반드시
- *          @CacheEvict(cacheNames = CacheNames.USER_SUMMARY_BY_PUBLIC_ID, key = "<publicId>")를 붙일 것.
- *          10분 만료는 그걸 빠뜨렸을 때의 안전장치일 뿐이다.
+ *   [주의] 사용자 상태(탈퇴/정지)나 닉네임을 바꾸는 기능을 추가하면 그 트랜잭션 안에서 반드시
+ *          publishEvent(new UserCacheEvictEvent(publicId))를 발행할 것. @CacheEvict는 쓰지 않는다 —
+ *          요청을 받은 서버만 지워서 서버 2대 이상이면 다른 서버에 옛 값이 남는다.
+ *          UserSummaryCacheInvalidator가 커밋 후 내 서버 evict + Redis Pub/Sub로 모든 서버 evict를 한다.
+ *          10분 만료는 발행을 빠뜨렸거나 Redis 메시지가 유실됐을 때의 안전장치다.
+ *   [서버 간 공유] 값은 서버마다 따로 들고, "무효화"만 Redis로 공유한다(위 Caffeine 선택 이유와 충돌하지 않는다).
  *
  * [통계] 위 두 캐시는 recordStats()로 적중/미스 횟수를 기록한다(부하 테스트 [캐시] 리포트용).
  *
